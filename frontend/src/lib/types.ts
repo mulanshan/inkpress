@@ -149,6 +149,12 @@ export interface BookExportInfo {
   updated_at: string | null;
 }
 
+export interface PdfTocItem {
+  level: number;
+  title: string;
+  page: number;
+}
+
 export interface BookItem {
   id: number;
   kind: "edition_issue" | "uploaded_book" | "magazine" | "web_clip";
@@ -160,6 +166,8 @@ export interface BookItem {
   original_format: string;
   active_format?: string;
   has_original?: boolean;
+  has_pdf?: boolean;
+  reader_mode?: "epub" | "pdf" | null;
   original_size_bytes?: number;
   file_size_bytes: number;
   conversion_status: "ready" | "converting" | "failed";

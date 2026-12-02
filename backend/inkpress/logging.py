@@ -8,6 +8,21 @@ import structlog
 from inkpress.config import get_settings
 
 
+class _QuietHealthLiveFilter(logging.Filter):
+    """Suppress routine 200 OK Docker healthcheck polling on `/api/v1/health/live`."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        if "/api/v1/health/live" not in msg:
+            return True
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 5:
+            status_code = args[4]
+            if isinstance(status_code, int):
+                return status_code >= 400
+        return " 200" not in msg
+
+
 def configure_logging() -> None:
     settings = get_settings()
     level = getattr(logging, settings.log_level.upper(), logging.INFO)
@@ -36,6 +51,9 @@ def configure_logging() -> None:
     logging.basicConfig(level=level, format="%(message)s", stream=sys.stdout)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _QuietHealthLiveFilter) for f in access_logger.filters):
+        access_logger.addFilter(_QuietHealthLiveFilter())
 
 
 def get_logger(name: str) -> structlog.stdlib.BoundLogger:

@@ -1334,3 +1334,116 @@ def unquote_header(val: str) -> str:
 
     return unquote(val)
 
+
+async def test_pdf_online_reader_and_quiet_health_log(
+    test_client: httpx.AsyncClient, tmp_path: Path
+) -> None:
+    import logging
+
+    import pymupdf
+    from inkpress.config import get_settings
+    from inkpress.db.base import get_session_factory
+    from inkpress.db.models import Book
+    from inkpress.logging import _QuietHealthLiveFilter
+
+    # Verify healthcheck access log filter suppresses 200 OK `/api/v1/health/live` only
+    flt = _QuietHealthLiveFilter()
+    rec_live_ok = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        "",
+        0,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:1234", "GET", "/api/v1/health/live", "1.1", 200),
+        None,
+    )
+    rec_live_err = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        "",
+        0,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:1234", "GET", "/api/v1/health/live", "1.1", 500),
+        None,
+    )
+    rec_books_ok = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        "",
+        0,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:1234", "GET", "/api/v1/books", "1.1", 200),
+        None,
+    )
+    assert flt.filter(rec_live_ok) is False
+    assert flt.filter(rec_live_err) is True
+    assert flt.filter(rec_books_ok) is True
+
+    headers = await _bootstrap_and_headers(test_client)
+
+    settings = get_settings()
+    settings.ensure_storage_dirs()
+    pdf_path = settings.library_data_dir / "originals" / "sample_scan.pdf"
+    doc = pymupdf.open()
+    p1 = doc.new_page(width=595, height=842)
+    p1.insert_text((72, 120), "Page One Cover")
+    p2 = doc.new_page(width=595, height=842)
+    p2.insert_text((72, 120), "Page Two Content")
+    doc.set_toc([[1, "第一章 封面", 1], [1, "第二章 正文", 2]])
+    doc.save(pdf_path)
+    doc.close()
+
+    factory = get_session_factory()
+    async with factory() as session:
+        pdf_book = Book(
+            kind="uploaded_book",
+            title="测试原版PDF阅读",
+            author="InkPress",
+            original_format="pdf",
+            original_path=str(pdf_path),
+            kindle_epub_path=str(pdf_path),
+            file_size_bytes=pdf_path.stat().st_size,
+            conversion_status="ready",
+        )
+        session.add(pdf_book)
+        await session.commit()
+        book_id = pdf_book.id
+
+    r_list = await test_client.get("/api/v1/books", headers=headers)
+    assert r_list.status_code == 200
+    item = next(x for x in r_list.json()["items"] if x["id"] == book_id)
+    assert item["can_read_online"] is True
+    assert item["has_pdf"] is True
+    assert item["reader_mode"] == "pdf"
+
+    r_info = await test_client.get(f"/api/v1/books/{book_id}/pdf/info", headers=headers)
+    assert r_info.status_code == 200
+    info_data = r_info.json()
+    assert info_data["page_count"] == 2
+    assert len(info_data["toc"]) == 2
+    assert info_data["toc"][0]["title"] == "第一章 封面"
+    assert "pdf_info_cache" not in info_data["book"]["metadata"]
+
+    r_page1 = await test_client.get(
+        f"/api/v1/books/{book_id}/pdf/pages/1?width=800", headers=headers
+    )
+    assert r_page1.status_code == 200
+    assert r_page1.headers["content-type"] == "image/webp"
+    assert r_page1.content[:4] == b"RIFF"
+    etag = r_page1.headers["etag"]
+
+    r_304 = await test_client.get(
+        f"/api/v1/books/{book_id}/pdf/pages/1?width=800",
+        headers={**headers, "If-None-Match": etag},
+    )
+    assert r_304.status_code == 304
+
+    r_oob = await test_client.get(f"/api/v1/books/{book_id}/pdf/pages/99", headers=headers)
+    assert r_oob.status_code == 404
+
+    r_stream = await test_client.get(f"/api/v1/books/{book_id}/pdf/file", headers=headers)
+    assert r_stream.status_code == 200
+    assert r_stream.headers["content-type"] == "application/pdf"
+    assert r_stream.headers["content-disposition"].startswith("inline;")
+
+

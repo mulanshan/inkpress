@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import shutil
+import time
 from datetime import UTC, datetime
 from typing import Any
 
@@ -21,6 +22,8 @@ from inkpress.worker.broker import get_stream_queue_depth, read_worker_heartbeat
 router = APIRouter(prefix="/api/v1/health", tags=["health"])
 
 WORKER_HEARTBEAT_MAX_AGE_SECONDS = 90.0
+STORAGE_USAGE_CACHE_TTL_SECONDS = 300.0
+_STORAGE_USAGE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
 @router.get("/live")
@@ -111,13 +114,21 @@ async def collect_deep_health(session: AsyncSession) -> dict[str, Any]:
     storage_status: dict[str, Any] = {"free_gb": 0.0}
     try:
         storage_dir = settings.library_data_dir
-        storage_dir.mkdir(parents=True, exist_ok=True)
-        usage = shutil.disk_usage(storage_dir)
-        storage_status = {
-            "free_gb": round(usage.free / (1024**3), 2),
-            "total_gb": round(usage.total / (1024**3), 2),
-            "path": str(storage_dir),
-        }
+        cache_key = str(storage_dir)
+        now_mono = time.monotonic()
+        cached_storage = _STORAGE_USAGE_CACHE.get(cache_key)
+        if cached_storage is not None and (now_mono - cached_storage[0]) < STORAGE_USAGE_CACHE_TTL_SECONDS:
+            storage_status = dict(cached_storage[1])
+        else:
+            if not storage_dir.exists():
+                storage_dir.mkdir(parents=True, exist_ok=True)
+            usage = shutil.disk_usage(storage_dir)
+            storage_status = {
+                "free_gb": round(usage.free / (1024**3), 2),
+                "total_gb": round(usage.total / (1024**3), 2),
+                "path": cache_key,
+            }
+            _STORAGE_USAGE_CACHE[cache_key] = (now_mono, storage_status)
     except Exception as exc:
         storage_status = {"free_gb": 0.0, "error": str(exc)[:200]}
 

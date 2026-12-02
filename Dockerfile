@@ -32,7 +32,15 @@ RUN pip install --upgrade pip && pip install .
 
 COPY --from=frontend-builder /web/dist /app/static
 
-RUN mkdir -p /data/library
+RUN groupadd -g 1000 inkpress \
+    && useradd -m -u 1000 -g 1000 -s /usr/sbin/nologin inkpress \
+    && mkdir -p /data/library /tmp/xdg-cache \
+    && chown -R 1000:1000 /app /data/library /home/inkpress /tmp/xdg-cache
+
+ENV HOME=/home/inkpress \
+    XDG_CACHE_HOME=/tmp/xdg-cache
+
+USER 1000:1000
 
 EXPOSE 8000
 

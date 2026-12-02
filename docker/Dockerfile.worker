@@ -8,7 +8,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     QT_QPA_PLATFORM=offscreen \
     QTWEBENGINE_DISABLE_SANDBOX=1 \
-    CALIBRE_CONFIG_DIRECTORY=/tmp/calibre-config
+    CALIBRE_CONFIG_DIRECTORY=/tmp/calibre-config \
+    HOME=/home/inkpress \
+    XDG_CACHE_HOME=/tmp/xdg-cache
 
 WORKDIR /app
 
@@ -28,6 +30,11 @@ COPY pyproject.toml README.md ./
 COPY backend ./backend
 RUN pip install --upgrade pip && pip install .
 
-RUN mkdir -p /data/library /tmp/calibre-config
+RUN groupadd -g 1000 inkpress \
+    && useradd -m -u 1000 -g 1000 -s /usr/sbin/nologin inkpress \
+    && mkdir -p /data/library /tmp/calibre-config /tmp/xdg-cache \
+    && chown -R 1000:1000 /app /data/library /tmp/calibre-config /tmp/xdg-cache /home/inkpress
+
+USER 1000:1000
 
 CMD ["python", "-m", "inkpress.worker.runner"]

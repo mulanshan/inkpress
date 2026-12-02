@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import io
 import posixpath
 import re
 import shutil
@@ -12,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+import pymupdf
 from fastapi import (
     APIRouter,
     BackgroundTasks,
@@ -20,11 +23,13 @@ from fastapi import (
     Form,
     HTTPException,
     Query,
+    Request,
     Response,
     UploadFile,
     status,
 )
 from fastapi.responses import FileResponse
+from PIL import Image
 from sqlalchemy import desc, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -137,11 +142,66 @@ def _sanitize_public_exports(raw_exports: Any) -> dict[str, dict[str, Any]]:
     return public_exports
 
 
+def _resolve_book_pdf_path(book: Book) -> Path | None:
+    for raw_path in (book.kindle_epub_path, book.original_path):
+        if not raw_path or not raw_path.lower().endswith(".pdf"):
+            continue
+        candidate = Path(raw_path)
+        if candidate.exists() and candidate.is_file():
+            return candidate
+    return None
+
+
+def _inspect_pdf_info(pdf_path: Path) -> tuple[int, list[dict[str, Any]]]:
+    with pymupdf.open(pdf_path) as doc:
+        page_count = len(doc)
+        if page_count <= 0:
+            raise ValueError("PDF 文件不包含有效页面")
+        raw_toc = doc.get_toc(simple=True) or []
+        toc: list[dict[str, Any]] = []
+        for entry in raw_toc[:500]:
+            if not isinstance(entry, (list, tuple)) or len(entry) < 3:
+                continue
+            lvl_raw, title_raw, page_raw = entry[0], entry[1], entry[2]
+            title = str(title_raw or "").strip()
+            if not title:
+                continue
+            try:
+                lvl = max(1, min(6, int(lvl_raw)))
+                page_num = max(1, min(page_count, int(page_raw)))
+            except (TypeError, ValueError):
+                continue
+            toc.append({"level": lvl, "title": title[:160], "page": page_num})
+        return page_count, toc
+
+
+def _render_pdf_page_webp(pdf_path: Path, page_number: int, target_width: int) -> bytes:
+    with pymupdf.open(pdf_path) as doc:
+        total = len(doc)
+        if page_number < 1 or page_number > total:
+            raise IndexError(f"Page {page_number} out of range (1..{total})")
+        page = doc[page_number - 1]
+        rect = page.rect
+        base_w = max(1.0, float(rect.width))
+        base_h = max(1.0, float(rect.height))
+        scale = min(3.0, max(0.75, float(target_width) / base_w))
+        max_dim = max(base_w * scale, base_h * scale)
+        if max_dim > 3200.0:
+            scale *= 3200.0 / max_dim
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+        img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        buf = io.BytesIO()
+        img.save(buf, format="WEBP", quality=84, method=4)
+        return buf.getvalue()
+
+
 def _book_dict(book: Book) -> dict[str, Any]:
     meta = dict(book.metadata_json or {})
     # Avoid shipping large chapter-index caches or internal filesystem paths in library items
     meta.pop("chapters_cache", None)
     meta.pop("chapters_cache_sig", None)
+    meta.pop("pdf_info_cache", None)
+    meta.pop("pdf_info_cache_sig", None)
     raw_exports = meta.pop("exports", None)
     public_exports = _sanitize_public_exports(raw_exports)
 
@@ -154,6 +214,19 @@ def _book_dict(book: Book) -> dict[str, Any]:
     has_orig = bool(orig_p is not None and orig_p.exists())
     orig_size = orig_p.stat().st_size if (orig_p is not None and has_orig) else book.file_size_bytes
 
+    has_epub = bool(
+        book.kindle_epub_path and book.kindle_epub_path.lower().endswith(".epub")
+    )
+    pdf_path = _resolve_book_pdf_path(book)
+    has_pdf = pdf_path is not None
+    reader_mode: str | None = None
+    if active_fmt == "pdf" and has_pdf:
+        reader_mode = "pdf"
+    elif has_epub:
+        reader_mode = "epub"
+    elif has_pdf:
+        reader_mode = "pdf"
+
     return {
         "id": book.id,
         "kind": book.kind,
@@ -165,6 +238,8 @@ def _book_dict(book: Book) -> dict[str, Any]:
         "original_format": book.original_format,
         "active_format": active_fmt,
         "has_original": has_orig,
+        "has_pdf": has_pdf,
+        "reader_mode": reader_mode,
         "original_size_bytes": orig_size,
         "file_size_bytes": book.file_size_bytes,
         "conversion_status": book.conversion_status,
@@ -172,9 +247,7 @@ def _book_dict(book: Book) -> dict[str, Any]:
         "metadata": meta,
         "exports": public_exports,
         "has_cover": bool(book.cover_path and Path(book.cover_path).exists()),
-        "can_read_online": bool(
-            book.kindle_epub_path and book.kindle_epub_path.lower().endswith(".epub")
-        ),
+        "can_read_online": reader_mode is not None,
         "scheduled_push_at": book.scheduled_push_at.isoformat() if book.scheduled_push_at else None,
         "pushed_count": book.pushed_count,
         "last_pushed_at": book.last_pushed_at.isoformat() if book.last_pushed_at else None,
@@ -325,6 +398,8 @@ async def reconvert_book(
         book.conversion_error = None
         meta.pop("chapters_cache", None)
         meta.pop("chapters_cache_sig", None)
+        meta.pop("pdf_info_cache", None)
+        meta.pop("pdf_info_cache_sig", None)
         meta.pop("default_export_max_mb", None)
         book.metadata_json = meta
         await session.commit()
@@ -796,6 +871,114 @@ async def get_book_epub_asset(
             "Content-Security-Policy": "default-src 'none'; sandbox",
             "Cache-Control": "private, max-age=86400",
         },
+    )
+
+
+@router.get("/{book_id}/pdf/info")
+async def get_book_pdf_info(
+    book_id: int,
+    _user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    book = await session.get(Book, book_id)
+    if book is None:
+        raise HTTPException(status_code=404, detail="Book not found")
+    pdf_path = _resolve_book_pdf_path(book)
+    if pdf_path is None:
+        raise HTTPException(status_code=404, detail="该图书不包含可在线阅读的 PDF 文件")
+
+    stat = pdf_path.stat()
+    stat_sig = f"{pdf_path}:{stat.st_mtime_ns}:{stat.st_size}"
+    meta = dict(book.metadata_json or {})
+    cached = meta.get("pdf_info_cache")
+    if (
+        isinstance(cached, dict)
+        and meta.get("pdf_info_cache_sig") == stat_sig
+        and int(cached.get("page_count") or 0) > 0
+    ):
+        page_count = int(cached["page_count"])
+        toc = list(cached.get("toc") or [])
+    else:
+        try:
+            page_count, toc = await asyncio.to_thread(_inspect_pdf_info, pdf_path)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="PDF 文件已不存在") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"无法解析 PDF 文件: {exc}") from exc
+        async with get_local_book_meta_lock(book_id):
+            locked_book = await fetch_book_for_update(session, book_id)
+            if locked_book is not None:
+                fresh_meta = dict(locked_book.metadata_json or {})
+                fresh_meta["pdf_info_cache"] = {"page_count": page_count, "toc": toc}
+                fresh_meta["pdf_info_cache_sig"] = stat_sig
+                locked_book.metadata_json = fresh_meta
+                await session.commit()
+                book = locked_book
+
+    return {"book": _book_dict(book), "page_count": page_count, "toc": toc}
+
+
+@router.get("/{book_id}/pdf/pages/{page_number}")
+async def get_book_pdf_page(
+    book_id: int,
+    page_number: int,
+    request: Request,
+    width: int = Query(default=1400, ge=480, le=2400),
+    _user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db),
+) -> Response:
+    if page_number < 1:
+        raise HTTPException(status_code=400, detail="页码必须大于等于 1")
+    book = await session.get(Book, book_id)
+    if book is None:
+        raise HTTPException(status_code=404, detail="Book not found")
+    pdf_path = _resolve_book_pdf_path(book)
+    if pdf_path is None:
+        raise HTTPException(status_code=404, detail="PDF 文件不存在")
+
+    stat = pdf_path.stat()
+    etag_raw = f"{book_id}:{stat.st_mtime_ns}:{stat.st_size}:p{page_number}:w{width}"
+    etag = f'"{hashlib.sha1(etag_raw.encode("utf-8")).hexdigest()[:20]}"'
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers={"ETag": etag})
+
+    try:
+        webp_bytes = await asyncio.to_thread(_render_pdf_page_webp, pdf_path, page_number, width)
+    except IndexError as exc:
+        raise HTTPException(status_code=404, detail="页码超出文档范围") from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="PDF 文件不存在") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"渲染 PDF 页面失败: {exc}") from exc
+
+    return Response(
+        content=webp_bytes,
+        media_type="image/webp",
+        headers={
+            "ETag": etag,
+            "Cache-Control": "private, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get("/{book_id}/pdf/file")
+async def stream_book_pdf_inline(
+    book_id: int,
+    _user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db),
+) -> FileResponse:
+    book = await session.get(Book, book_id)
+    if book is None:
+        raise HTTPException(status_code=404, detail="Book not found")
+    pdf_path = _resolve_book_pdf_path(book)
+    if pdf_path is None:
+        raise HTTPException(status_code=404, detail="PDF 文件不存在")
+    return FileResponse(
+        pdf_path,
+        media_type="application/pdf",
+        content_disposition_type="inline",
+        filename=_safe_download_filename(book.title, ".pdf"),
     )
 
 
