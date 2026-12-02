@@ -1246,7 +1246,7 @@ export function StudioPage() {
                   type="text"
                   value={netProxy}
                   onChange={(e) => setNetProxy(e.target.value)}
-                  placeholder="http://127.0.0.1:7890"
+                  placeholder="http://192.168.50.107:6152"
                   className="w-full rounded-lg border px-3 py-2 font-mono text-xs"
                   style={{ backgroundColor: "var(--bg-canvas)", borderColor: "var(--border-hairline)" }}
                 />

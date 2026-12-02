@@ -24,9 +24,11 @@ services:
       TZ: ${TZ:-Asia/Shanghai}
       NODE_USE_ENV_PROXY: "1"
       NODE_OPTIONS: "--import /app/proxy-preload.mjs"
-      HTTP_PROXY: ${OUTBOUND_PROXY:-}
-      HTTPS_PROXY: ${OUTBOUND_PROXY:-}
-      NO_PROXY: localhost,127.0.0.1,::1,.local,newsnow,rsshub,byparr,postgres,redis
+      NO_PROXY: localhost,127.0.0.1,::1,mulanshan,192.168.50.104,host.docker.internal,.local,.lan,.internal,192.168.0.0/16,172.16.0.0/12,10.0.0.0/8,100.64.0.0/10,rms-postgres,redis-shared,postgres,redis,emby_server,clouddrive2,qbittorrent,navidrome,cookiecloud,byparr,flaresolverr,rsshub,pansou,newsnow,inkpress-app
+      no_proxy: localhost,127.0.0.1,::1,mulanshan,192.168.50.104,host.docker.internal,.local,.lan,.internal,192.168.0.0/16,172.16.0.0/12,10.0.0.0/8,100.64.0.0/10,rms-postgres,redis-shared,postgres,redis,emby_server,clouddrive2,qbittorrent,navidrome,cookiecloud,byparr,flaresolverr,rsshub,pansou,newsnow,inkpress-app
+    env_file:
+      - path: ${COMMON_PROXY_ENV_FILE:-/opt/docker/_common/proxy.env}
+        required: false
     volumes:
       - ./data/newsnow:/usr/app/.data
       - ./newsnow-proxy-preload.mjs:/app/proxy-preload.mjs:ro
